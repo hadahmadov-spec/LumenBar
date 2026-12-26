@@ -1,12 +1,5 @@
 import Foundation
 
-enum SessionMode: String {
-    /// Keeps the display and the Mac awake. Closing the lid still sleeps.
-    case awake = "ordinary"
-    /// Also turns off all system sleep, so the Mac keeps running with the lid closed.
-    case lidClosed = "closed-lid"
-}
-
 enum EndReason: String {
     case user, finished, lowBattery, helperUnavailable, helperLost, sleepLockLost, sleepAlreadyOff, assertionFailed
 
@@ -32,7 +25,8 @@ enum EndReason: String {
     func update(closed: Bool) -> Bool
 }
 
-/// The rules of a session, without any user interface.
+/// The rules of a session, without any user interface. Every session turns off all
+/// system sleep and keeps the display awake, so the Mac runs with the lid closed.
 /// Call `tick()` about once a second while `needsTicks` is true.
 @MainActor final class Session {
     struct Environment {
@@ -47,7 +41,7 @@ enum EndReason: String {
     }
 
     enum Event: Equatable {
-        case started(SessionMode, minutes: Int?)
+        case started(minutes: Int?)
         case ended(EndReason)
         case virtualDesktop(available: Bool)
         case sleepStuck
@@ -59,7 +53,7 @@ enum EndReason: String {
     private let environment: Environment
     var onEvent: (Event) -> Void = { _ in }
 
-    private(set) var mode: SessionMode?
+    private(set) var active = false
     private(set) var deadline: ContinuousClock.Instant?
     private(set) var lastEnd: (reason: EndReason, date: Date)?
     /// True when it is safe to close the lid.
@@ -75,28 +69,24 @@ enum EndReason: String {
 
     init(_ environment: Environment) { self.environment = environment }
 
-    var needsTicks: Bool { mode != nil || lock != nil || restoreBy != nil }
-    var restoringSleep: Bool { mode != .lidClosed && (lock != nil || restoreBy != nil) }
-    var canStartLidClosed: Bool { !restoringSleep }
+    var needsTicks: Bool { active || lock != nil || restoreBy != nil }
+    var restoringSleep: Bool { !active && (lock != nil || restoreBy != nil) }
+    var canStart: Bool { !restoringSleep }
 
-    /// Starts a session, or changes the mode and duration of the current one.
-    func start(_ newMode: SessionMode, minutes: Int?) {
-        if newMode == .lidClosed && !canStartLidClosed { return }
-        recheckSleep()
-        if awake == nil { awake = environment.holdAwake() }
-        guard awake != nil else { return finish(.assertionFailed) }
-        if newMode != mode {
-            if newMode == .lidClosed {
-                guard environment.sleepDisabled() == false else { return finish(.sleepAlreadyOff) }
-                lock = environment.makeLock()
-                lock?.start()
-            } else {
-                releaseLid()
-            }
+    /// Starts a session, or changes the duration of the current one.
+    func start(minutes: Int?) {
+        guard canStart else { return }
+        if !active {
+            recheckSleep()
+            guard environment.sleepDisabled() == false else { return finish(.sleepAlreadyOff) }
+            awake = environment.holdAwake()
+            guard awake != nil else { return finish(.assertionFailed) }
+            lock = environment.makeLock()
+            lock?.start()
+            active = true
         }
-        mode = newMode
         deadline = minutes.map { environment.now() + .seconds($0 * 60) }
-        onEvent(.started(newMode, minutes: minutes))
+        onEvent(.started(minutes: minutes))
     }
 
     /// Drops the warning if the helper managed to restore sleep later.
@@ -105,7 +95,7 @@ enum EndReason: String {
     }
 
     func end() {
-        guard mode != nil else { return }
+        guard active else { return }
         finish(.user)
     }
 
@@ -114,17 +104,17 @@ enum EndReason: String {
         if let lock, !lock.running {
             self.lock = nil
             restoreBy = environment.now() + Self.restorePatience
-            if mode == .lidClosed { finish(lidReady ? .helperLost : .helperUnavailable) }
+            if active { finish(lidReady ? .helperLost : .helperUnavailable) }
         }
         checkSleepRestored()
         recheckSleep()
-        guard let mode else { return }
+        guard active else { return }
         if let deadline, environment.now() >= deadline { return finish(.finished) }
         if environment.lowBattery() { return finish(.lowBattery) }
-        if mode == .lidClosed { keepLidSession() }
+        keepRunning()
     }
 
-    private func keepLidSession() {
+    private func keepRunning() {
         guard let lock, lock.acknowledged else { return }
         guard let sleepDisabled = environment.sleepDisabled() else { return }
         guard sleepDisabled else {
@@ -143,20 +133,16 @@ enum EndReason: String {
     }
 
     private func finish(_ reason: EndReason) {
-        mode = nil
+        active = false
         deadline = nil
-        releaseLid()
-        awake = nil
-        lastEnd = (reason, Date())
-        onEvent(.ended(reason))
-    }
-
-    private func releaseLid() {
         lidReady = false
         // Remove the virtual display first, so macOS sees the real lid when sleep returns.
         desktop = nil
         desktopAvailable = nil
         lock?.stop()
+        awake = nil
+        lastEnd = (reason, Date())
+        onEvent(.ended(reason))
     }
 
     private func checkSleepRestored() {
@@ -174,13 +160,8 @@ enum EndReason: String {
 extension Session {
     /// One line for the menu.
     var statusText: String {
-        // First, because an ordinary session does not make a closed lid safe.
         if sleepStuck { return "Sleep is still off · see README" }
-        switch mode {
-        case .awake: return "Keeping awake" + timeLeft
-        case .lidClosed: return lidReady ? "Lid can be closed" + timeLeft : "Turning sleep off…"
-        case nil: break
-        }
+        if active { return lidReady ? "Lid can be closed" + timeLeft : "Turning sleep off…" }
         if restoringSleep { return "Turning sleep back on…" }
         guard let lastEnd, lastEnd.reason != .user else { return "No active session" }
         return "\(lastEnd.reason.text) · ended \(lastEnd.date.formatted(date: .omitted, time: .shortened))"

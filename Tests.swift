@@ -302,9 +302,9 @@ final class FakeAssertion {}
         for _ in 0..<seconds { clock += .seconds(1); session.tick() }
     }
 
-    /// Starts a closed-lid session that the helper has confirmed.
-    func startLidClosed(minutes: Int? = nil) {
-        session.start(.lidClosed, minutes: minutes)
+    /// Starts a session that the helper has confirmed.
+    func startConfirmed(minutes: Int? = nil) {
+        session.start(minutes: minutes)
         lock.confirm()
         session.tick()
     }
@@ -313,41 +313,26 @@ final class FakeAssertion {}
 }
 
 @MainActor func sessionTests() {
-    print("Ordinary session")
+    print("Every session is for a closed lid")
     var mac = FakeMac()
-    mac.session.start(.awake, minutes: 15)
-    mac.pass(60)
-    expect(mac.locks.isEmpty && mac.stillAwake, "does not touch system sleep or the helper")
-    mac.pass(14 * 60 - 1)
-    expect(mac.session.mode == .awake, "runs until its deadline")
-    mac.pass(1)
-    expect(mac.session.lastEnd?.reason == .finished && !mac.stillAwake, "ends at its deadline")
-    expect(!mac.session.needsTicks, "leaves no timer behind")
-
-    mac = FakeMac()
-    mac.sleepDisabled = true
-    mac.session.start(.awake, minutes: nil)
-    mac.pass(60)
-    expect(mac.session.mode == .awake, "works when another app turned sleep off")
-    mac.session.start(.awake, minutes: 1)
-    expect(mac.assertionsMade == 1 && mac.session.deadline != nil, "changes its duration in place")
-    mac.session.end()
-    expect(mac.session.lastEnd?.reason == .user && !mac.stillAwake, "ends when asked")
-
-    mac = FakeMac()
-    mac.session.start(.awake, minutes: nil)
-    mac.lowBattery = true
-    mac.pass(1)
-    expect(mac.session.lastEnd?.reason == .lowBattery, "ends on low battery")
+    for minutes in [nil, 15, 45] {
+        mac = FakeMac()
+        mac.session.start(minutes: minutes)
+        let started = mac.locks.count == 1 && mac.lock.running && mac.stillAwake
+        mac.lock.confirm()
+        mac.pass(1)
+        expect(started && mac.session.lidReady, "turns sleep off for \(minutes.map { "\($0) minutes" } ?? "unlimited time")")
+    }
 
     mac = FakeMac()
     mac.allowsAssertion = false
-    mac.session.start(.awake, minutes: nil)
-    expect(mac.session.mode == nil && mac.session.lastEnd?.reason == .assertionFailed, "reports a refusal by macOS")
+    mac.session.start(minutes: nil)
+    expect(!mac.session.active && mac.session.lastEnd?.reason == .assertionFailed, "reports a refusal by macOS")
+    expect(mac.locks.isEmpty, "leaves sleep on after a refusal")
 
-    print("Closed-lid session")
+    print("Session")
     mac = FakeMac()
-    mac.session.start(.lidClosed, minutes: nil)
+    mac.session.start(minutes: nil)
     mac.pass(3)
     expect(!mac.session.lidReady, "is not ready before the helper confirms")
     mac.lock.confirm()
@@ -357,7 +342,7 @@ final class FakeAssertion {}
     mac.lidClosed = true
     mac.virtualDisplayWorks = false
     mac.pass(600)
-    expect(mac.session.mode == .lidClosed && mac.sleepDisabled == true, "survives without a virtual display")
+    expect(mac.session.active && mac.sleepDisabled == true, "survives without a virtual display")
     mac.session.end()
     expect(mac.trace == ["display released", "lock released"], "drops the display before sleep returns")
     expect(mac.session.restoringSleep, "shows that sleep is being restored")
@@ -365,62 +350,63 @@ final class FakeAssertion {}
     expect(!mac.session.restoringSleep && !mac.session.needsTicks, "finishes once sleep is back")
 
     mac = FakeMac()
-    mac.startLidClosed(minutes: 1)
-    mac.pass(60)
+    mac.startConfirmed(minutes: 1)
+    mac.pass(59)
+    expect(mac.session.active, "runs until its deadline")
+    mac.pass(1)
     expect(mac.session.lastEnd?.reason == .finished && mac.trace.last == "lock released", "ends at its deadline")
 
     mac = FakeMac()
-    mac.startLidClosed()
+    mac.startConfirmed()
     mac.lowBattery = true
     mac.pass(1)
     expect(mac.session.lastEnd?.reason == .lowBattery && mac.trace.last == "lock released", "ends on low battery")
 
     mac = FakeMac()
     mac.sleepDisabled = true
-    mac.session.start(.lidClosed, minutes: nil)
+    mac.session.start(minutes: nil)
     expect(mac.locks.isEmpty && mac.session.lastEnd?.reason == .sleepAlreadyOff, "does not take over existing settings")
 
     mac = FakeMac()
-    mac.session.start(.lidClosed, minutes: nil)
+    mac.session.start(minutes: nil)
     mac.lock.finish()
     mac.pass(1)
     expect(mac.session.lastEnd?.reason == .helperUnavailable && !mac.stillAwake, "says when the helper is missing")
 
     mac = FakeMac()
-    mac.startLidClosed()
+    mac.startConfirmed()
     mac.lock.finish()
     mac.pass(1)
     expect(mac.session.lastEnd?.reason == .helperLost, "says when the helper is lost")
 
     mac = FakeMac()
-    mac.startLidClosed()
+    mac.startConfirmed()
     mac.sleepDisabled = false
     mac.pass(1)
     expect(mac.session.lastEnd?.reason == .sleepLockLost, "notices when sleep was turned back on")
 
     mac = FakeMac()
-    mac.startLidClosed()
+    mac.startConfirmed()
     mac.sleepDisabled = nil
     mac.pass(5)
-    expect(mac.session.mode == .lidClosed, "does not guess when macOS reports nothing")
+    expect(mac.session.active, "does not guess when macOS reports nothing")
 
-    print("Switching and cleanup")
+    print("Changes and cleanup")
     mac = FakeMac()
-    mac.session.start(.awake, minutes: nil)
-    mac.session.start(.lidClosed, minutes: nil)
-    expect(mac.locks.count == 1 && mac.assertionsMade == 1, "ordinary to closed lid keeps the Mac awake")
-    mac.lock.confirm()
-    mac.pass(1)
-    mac.session.start(.awake, minutes: nil)
-    expect(mac.trace.last == "lock released" && mac.session.mode == .awake && mac.stillAwake, "closed lid to ordinary only returns sleep")
-    expect(!mac.session.canStartLidClosed, "waits for sleep before another closed-lid session")
-    mac.session.start(.lidClosed, minutes: nil)
-    expect(mac.locks.count == 1 && mac.session.mode == .awake, "ignores a closed-lid start while waiting")
+    mac.startConfirmed()
+    mac.session.start(minutes: 1)
+    expect(mac.locks.count == 1 && mac.assertionsMade == 1 && mac.session.lidReady, "changes its duration in place")
+    mac.pass(60)
+    expect(mac.session.lastEnd?.reason == .finished, "ends at the new deadline")
+    expect(!mac.session.canStart, "waits for sleep before the next session")
+    mac.session.start(minutes: nil)
+    expect(mac.locks.count == 1 && !mac.session.active, "ignores a start while waiting")
     mac.helperRestoresSleep()
-    expect(mac.session.canStartLidClosed && mac.session.mode == .awake, "allows it again afterwards")
+    mac.session.start(minutes: nil)
+    expect(mac.locks.count == 2 && mac.session.active, "starts again afterwards")
 
     mac = FakeMac()
-    mac.startLidClosed()
+    mac.startConfirmed()
     mac.lock.finish()
     mac.pass(20)
     mac.sleepDisabled = false
@@ -428,20 +414,19 @@ final class FakeAssertion {}
     expect(!mac.session.sleepStuck, "gives the helper time to restore sleep")
 
     mac = FakeMac()
-    mac.startLidClosed()
+    mac.startConfirmed()
     mac.lock.finish()
     mac.pass(40)
     expect(mac.session.sleepStuck && mac.events.last == .sleepStuck, "warns if sleep stays off")
     expect(!mac.session.needsTicks, "warns only once")
-    mac.session.start(.awake, minutes: nil)
-    mac.pass(1)
-    expect(mac.session.sleepStuck && mac.session.statusText.hasPrefix("Sleep is still off"), "an ordinary session does not hide the warning")
+    mac.session.start(minutes: nil)
+    expect(!mac.session.active && mac.session.statusText.hasPrefix("Sleep is still off"), "a refused start does not hide the warning")
     mac.sleepDisabled = false
-    mac.pass(1)
-    expect(!mac.session.sleepStuck, "clears the warning during a session")
+    mac.session.start(minutes: nil)
+    expect(mac.session.active && !mac.session.sleepStuck, "starts and clears the warning once sleep is back")
 
     mac = FakeMac()
-    mac.startLidClosed()
+    mac.startConfirmed()
     mac.lock.finish()
     mac.pass(40)
     mac.session.recheckSleep()
@@ -456,24 +441,23 @@ final class FakeAssertion {}
     let mac = FakeMac()
     func shows(_ text: String) { expect(mac.session.statusText == text, text) }
     shows("No active session")
-    mac.session.start(.awake, minutes: nil)
-    shows("Keeping awake")
-    mac.session.start(.awake, minutes: 90)
-    shows("Keeping awake · 1:30:00 left")
-    mac.pass(1)
-    shows("Keeping awake · 1:29:59 left")
-    mac.session.start(.lidClosed, minutes: 15)
+    mac.session.start(minutes: nil)
     shows("Turning sleep off…")
     mac.lock.confirm()
     mac.session.tick()
-    shows("Lid can be closed · 0:15:00 left")
+    shows("Lid can be closed")
+    mac.session.start(minutes: 90)
+    shows("Lid can be closed · 1:30:00 left")
+    mac.pass(1)
+    shows("Lid can be closed · 1:29:59 left")
     mac.session.end()
     shows("Turning sleep back on…")
     mac.helperRestoresSleep()
     shows("No active session")
-    mac.session.start(.awake, minutes: nil)
+    mac.startConfirmed()
     mac.lowBattery = true
     mac.pass(1)
+    mac.helperRestoresSleep()
     expect(mac.session.statusText.hasPrefix("Low battery · ended "), "Low battery with its time")
 }
 

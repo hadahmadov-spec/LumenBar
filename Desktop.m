@@ -1,8 +1,8 @@
 #import "Desktop.h"
 #import <CoreGraphics/CoreGraphics.h>
 
-// Undocumented CoreGraphics interfaces. Resolve at runtime so an OS update
-// can leave ordinary display sessions available without a launch failure.
+// Undocumented CoreGraphics interfaces. Resolve at runtime, so an OS update that
+// removes them costs only the virtual display and not the whole app.
 @protocol LBDescriptor
 @property(nonatomic, strong) NSString *name;
 @property(nonatomic, strong) dispatch_queue_t queue;

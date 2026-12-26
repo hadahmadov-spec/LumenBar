@@ -24,10 +24,12 @@ private struct Choice {
 
 @MainActor final class LumenApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let session = Session(.live)
-    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    // macOS hides icons that do not fit beside the camera. A narrow icon that never
+    // changes its width is less likely to be pushed out when a session starts.
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let status = NSMenuItem()
     private let stop = NSMenuItem(title: "End Session", action: #selector(endSession), keyEquivalent: "")
-    private let lidItem = NSMenuItem(title: "Keep Running with Lid Closed", action: nil, keyEquivalent: "")
+    private var choices = [NSMenuItem]()
     private var timer: Timer?
     private var symbol = ""
     private var warningSeen = false
@@ -52,30 +54,19 @@ private struct Choice {
         menu.addItem(stop)
 
         menu.addItem(.separator())
-        menu.addItem(.sectionHeader(title: "Keep Awake"))
-        addChoices(to: menu, action: #selector(startAwake))
-
-        menu.addItem(.separator())
-        let lidMenu = NSMenu()
-        lidMenu.autoenablesItems = false
-        lidMenu.addItem(.sectionHeader(title: "Turns off all sleep. Do not put the Mac in a bag."))
-        addChoices(to: lidMenu, action: #selector(startLidClosed))
-        lidItem.submenu = lidMenu
-        lidItem.image = NSImage(systemSymbolName: "laptopcomputer", accessibilityDescription: nil)
-        menu.addItem(lidItem)
+        menu.addItem(.sectionHeader(title: "Keep Running with Lid Closed"))
+        for choice in Choice.all {
+            let item = menu.addItem(withTitle: choice.title, action: #selector(start), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice
+            item.image = NSImage(systemSymbolName: choice.symbol, accessibilityDescription: nil)
+            choices.append(item)
+        }
+        menu.addItem(.sectionHeader(title: "Turns off all sleep. Not for use in a bag."))
 
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit LumenBar", action: #selector(NSApplication.terminate), keyEquivalent: "q").target = NSApp
         return menu
-    }
-
-    private func addChoices(to menu: NSMenu, action: Selector) {
-        for choice in Choice.all {
-            let item = menu.addItem(withTitle: choice.title, action: action, keyEquivalent: "")
-            item.target = self
-            item.representedObject = choice
-            item.image = NSImage(systemSymbolName: choice.symbol, accessibilityDescription: nil)
-        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -90,17 +81,14 @@ private struct Choice {
 
     // MARK: Actions
 
-    @objc private func startAwake(_ sender: NSMenuItem) { start(.awake, sender) }
-    @objc private func startLidClosed(_ sender: NSMenuItem) { start(.lidClosed, sender) }
-
-    private func start(_ mode: SessionMode, _ sender: NSMenuItem) {
+    @objc private func start(_ sender: NSMenuItem) {
         guard let choice = sender.representedObject as? Choice else { return }
         switch choice.length {
-        case .unlimited: session.start(mode, minutes: nil)
-        case .minutes(let minutes): session.start(mode, minutes: minutes)
+        case .unlimited: session.start(minutes: nil)
+        case .minutes(let minutes): session.start(minutes: minutes)
         case .custom:
             guard let minutes = askForMinutes() else { return }
-            session.start(mode, minutes: minutes)
+            session.start(minutes: minutes)
         }
         refresh()
     }
@@ -154,8 +142,8 @@ private struct Choice {
             timer = nil
         }
 
-        stop.isHidden = session.mode == nil
-        lidItem.isEnabled = session.canStartLidClosed
+        stop.isHidden = !session.active
+        choices.forEach { $0.isEnabled = session.canStart }
         status.title = "LumenBar · " + session.statusText
         statusItem.button?.toolTip = status.title
         let symbol = currentSymbol
@@ -167,20 +155,16 @@ private struct Choice {
 
     private var currentSymbol: String {
         if session.sleepStuck { return "exclamationmark.triangle" }
-        switch session.mode {
-        case .awake: return "sun.max.fill"
-        case .lidClosed: return session.lidReady ? "laptopcomputer" : "hourglass"
-        case nil: break
-        }
+        if session.active { return session.lidReady ? "mug.fill" : "hourglass" }
         if session.restoringSleep { return "hourglass" }
         if let end = session.lastEnd, !end.reason.expected, !warningSeen { return "exclamationmark.triangle" }
-        return "sun.min"
+        return "mug"
     }
 
     private func handle(_ event: Session.Event) {
         switch event {
-        case .started(let mode, let minutes):
-            log.notice("Started \(mode.rawValue, privacy: .public) session, minutes: \(minutes ?? 0)")
+        case .started(let minutes):
+            log.notice("Started session, minutes: \(minutes ?? 0)")
             askToNotify()
         case .ended(let reason):
             log.notice("Session ended: \(reason.text, privacy: .public)")

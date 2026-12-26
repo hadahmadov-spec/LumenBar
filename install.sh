@@ -149,6 +149,6 @@ if pkill -x -U "$UID" LumenBar; then
 fi
 
 "$app/Contents/MacOS/LumenBar" --verify-power-helper ||
-    fail "Installed, but the sleep helper failed its check. Ordinary sessions still work."
+    fail "Installed, but the sleep helper failed its check, so sessions will not start."
 open "$app"
 echo "LumenBar $(defaults read "$app/Contents/Info" CFBundleShortVersionString) is installed and running."
