@@ -1,233 +1,258 @@
 import AppKit
-import IOKit.pwr_mgt
-import IOKit.ps
+import UserNotifications
+import os
 
-@MainActor
-final class Lumen: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let menu = NSMenu()
-    private let state = NSMenuItem()
+private let log = Logger(subsystem: logSubsystem, category: "session")
+
+/// What one menu item starts.
+private struct Choice {
+    enum Length { case unlimited, minutes(Int), custom }
+    let title: String
+    let symbol: String
+    let length: Length
+
+    static let all = [
+        Choice(title: "Indefinitely", symbol: "infinity", length: .unlimited),
+        Choice(title: "15 minutes", symbol: "clock", length: .minutes(15)),
+        Choice(title: "30 minutes", symbol: "clock", length: .minutes(30)),
+        Choice(title: "1 hour", symbol: "clock", length: .minutes(60)),
+        Choice(title: "2 hours", symbol: "clock", length: .minutes(120)),
+        Choice(title: "4 hours", symbol: "clock", length: .minutes(240)),
+        Choice(title: "Custom Duration…", symbol: "slider.horizontal.3", length: .custom),
+    ]
+}
+
+@MainActor final class LumenApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let session = Session(.live)
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let status = NSMenuItem()
     private let stop = NSMenuItem(title: "End Session", action: #selector(endSession), keyEquivalent: "")
-    private var locks = [IOPMAssertionID]()
-    private var deadline: ContinuousClock.Instant?
-    private var lid: LidSession?
-    private var desktop: AgentDesktop?
-    private var lastSymbol = ""
-    private var ready = false
-    private var desktopLost: ContinuousClock.Instant?
-    private var waitingToQuit = false
-    private var authorized = false
-    private var warning: String?
+    private let lidItem = NSMenuItem(title: "Keep Running with Lid Closed", action: nil, keyEquivalent: "")
     private var timer: Timer?
+    private var symbol = ""
+    private var warningSeen = false
+    private var quitBy: ContinuousClock.Instant?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        session.onEvent = { [weak self] in self?.handle($0) }
+        statusItem.menu = makeMenu()
+        refresh()
+    }
+
+    // MARK: Menu
+
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
-        state.isEnabled = false
-        menu.addItem(state)
+        status.isEnabled = false
+        menu.addItem(status)
         stop.target = self
         stop.image = NSImage(systemSymbolName: "stop.circle", accessibilityDescription: nil)
         menu.addItem(stop)
+
         menu.addItem(.separator())
-        for (title, minutes) in [("Indefinitely", 0), ("15 minutes", 15), ("30 minutes", 30),
-                                 ("1 hour", 60), ("2 hours", 120), ("4 hours", 240), ("Custom Duration…", -1)] {
-            let option = menu.addItem(withTitle: title, action: #selector(selectTime(_:)), keyEquivalent: "")
-            option.target = self
-            option.tag = minutes
-            option.image = NSImage(systemSymbolName: minutes == 0 ? "infinity" : minutes < 0 ? "slider.horizontal.3" : "clock", accessibilityDescription: nil)
+        menu.addItem(.sectionHeader(title: "Keep Awake"))
+        addChoices(to: menu, action: #selector(startAwake))
+
+        menu.addItem(.separator())
+        let lidMenu = NSMenu()
+        lidMenu.autoenablesItems = false
+        lidMenu.addItem(.sectionHeader(title: "Turns off all sleep. Do not put the Mac in a bag."))
+        addChoices(to: lidMenu, action: #selector(startLidClosed))
+        lidItem.submenu = lidMenu
+        lidItem.image = NSImage(systemSymbolName: "laptopcomputer", accessibilityDescription: nil)
+        menu.addItem(lidItem)
+
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit LumenBar", action: #selector(NSApplication.terminate), keyEquivalent: "q").target = NSApp
+        return menu
+    }
+
+    private func addChoices(to menu: NSMenu, action: Selector) {
+        for choice in Choice.all {
+            let item = menu.addItem(withTitle: choice.title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice
+            item.image = NSImage(systemSymbolName: choice.symbol, accessibilityDescription: nil)
         }
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit LumenBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
-        item.menu = menu
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        session.recheckSleep()
         refresh()
     }
 
-    @objc private func selectTime(_ sender: NSMenuItem) {
-        var minutes = sender.tag
-        if minutes < 0 {
-            let alert = NSAlert()
-            alert.messageText = "Session Duration"
-            alert.informativeText = "Enter a duration between 1 and 10,080 minutes."
-            let input = NSTextField(string: "45")
-            input.frame = NSRect(x: 0, y: 0, width: 240, height: 24)
-            alert.accessoryView = input
-            alert.window.initialFirstResponder = input
-            alert.addButton(withTitle: "Start")
-            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-            NSApp.activate()
-            while true {
-                guard alert.runModal() == .alertFirstButtonReturn else { return }
-                if let value = Int(input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
-                   (1...10080).contains(value) {
-                    minutes = value
-                    break
-                }
-                alert.informativeText = "Enter a whole number between 1 and 10,080."
-                NSSound.beep()
-            }
-        }
-        if locks.isEmpty {
-            guard lid == nil else { return }
-            warning = nil
-            for type in [kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionTypePreventUserIdleSystemSleep] {
-                var id: IOPMAssertionID = 0
-                guard IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                    "LumenBar • Keep display awake" as CFString, &id) == kIOReturnSuccess else {
-                    finish()
-                    let alert = NSAlert()
-                    alert.messageText = "macOS could not keep the display awake."
-                    alert.runModal()
-                    return
-                }
-                locks.append(id)
-            }
-            guard LidSession.sleepDisabled == false else {
-                finish("Check existing sleep settings")
-                return
-            }
-            let session = LidSession()
-            authorized = false
-            lid = session
-            session.start()
-            let tick = Timer(timeInterval: 1, target: self, selector: #selector(refresh), userInfo: nil, repeats: true)
-            RunLoop.main.add(tick, forMode: .common)
-            timer = tick
-        }
-        deadline = minutes == 0 ? nil : .now + .seconds(minutes * 60)
+    func menuDidClose(_ menu: NSMenu) {
+        warningSeen = true
         refresh()
     }
 
-    @objc private func endSession() { finish() }
+    // MARK: Actions
 
-    private func finish(_ message: String? = nil) {
-        warning = message
-        deadline = nil
-        ready = false
-        desktopLost = nil
-        lid?.stop()
-        desktop = nil
-        for id in locks { IOPMAssertionRelease(id) }
-        locks.removeAll()
-        render()
+    @objc private func startAwake(_ sender: NSMenuItem) { start(.awake, sender) }
+    @objc private func startLidClosed(_ sender: NSMenuItem) { start(.lidClosed, sender) }
+
+    private func start(_ mode: SessionMode, _ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? Choice else { return }
+        switch choice.length {
+        case .unlimited: session.start(mode, minutes: nil)
+        case .minutes(let minutes): session.start(mode, minutes: minutes)
+        case .custom:
+            guard let minutes = askForMinutes() else { return }
+            session.start(mode, minutes: minutes)
+        }
+        refresh()
     }
 
-    @objc private func refresh() {
-        if let lid {
-            lid.poll()
-            if !lid.running {
-                let wasActive = !locks.isEmpty
-                self.lid = nil
-                timer?.invalidate()
-                timer = nil
-                if wasActive { finish("Session ended · Check power helper") }
-                if LidSession.sleepDisabled != false {
-                    warning = "Check system sleep settings"
-                    let alert = NSAlert()
-                    alert.messageText = "System sleep may still be disabled."
-                    alert.informativeText = "Check pmset -g in Terminal. If LumenBar disabled sleep, run sudo pmset -a disablesleep 0."
-                    alert.runModal()
-                }
-                if waitingToQuit { waitingToQuit = false; NSApp.reply(toApplicationShouldTerminate: true) }
-            } else if !locks.isEmpty {
-                if let deadline, ContinuousClock.now >= deadline { finish(); return }
-                if IOPSGetBatteryWarningLevel().rawValue >= kIOPSLowBatteryWarningEarly.rawValue {
-                    finish("Session ended · Low battery")
-                    return
-                }
-                if lid.acknowledged && LidSession.sleepDisabled == true {
-                    authorized = true
-                    if desktop == nil { desktop = AgentDesktop() }
-                    ready = desktop?.update(closed: LidSession.closed) == true
-                    if ready { desktopLost = nil }
-                    else if desktopLost == nil { desktopLost = .now }
-                    if let desktopLost, desktopLost.duration(to: .now) >= .seconds(30) {
-                        finish("Virtual display unavailable")
-                        return
-                    }
-                } else if authorized {
-                    finish("Sleep protection interrupted")
-                    return
-                }
-            }
-        }
-        render()
+    @objc private func endSession() {
+        session.end()
+        refresh()
     }
 
-    private func render() {
-        let active = !locks.isEmpty
-        var label = active ? "Active indefinitely" : "No active session"
-        if let deadline {
-            let now = ContinuousClock.now
-            guard now < deadline else { finish(); return }
-            let seconds = Int(now.duration(to: deadline).components.seconds) + 1
-            label = String(format: "%d:%02d:%02d remaining", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    private func askForMinutes() -> Int? {
+        guard NSApp.modalWindow == nil else { return nil }
+        let alert = NSAlert()
+        alert.messageText = "Session Duration"
+        alert.informativeText = "Enter a duration between 1 and 10,080 minutes."
+        let input = NSTextField(string: "45")
+        input.frame = NSRect(x: 0, y: 0, width: 240, height: 24)
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+        alert.addButton(withTitle: "Start")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        NSApp.activate()
+        while alert.runModal() == .alertFirstButtonReturn {
+            if let minutes = Int(input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+               (1...10080).contains(minutes) { return minutes }
+            alert.informativeText = "Enter a whole number between 1 and 10,080."
+            NSSound.beep()
         }
-        if active && !ready { label = desktop == nil ? "Connecting to power helper…" : "Preparing desktop…" }
-        if !active { label = lid != nil ? "Restoring sleep…" : warning ?? label }
-        for option in menu.items where option.action == #selector(selectTime(_:)) {
-            option.isEnabled = lid == nil || active
-        }
-        stop.isHidden = !active
-        let symbol = warning != nil && lid == nil ? "exclamationmark.triangle" :
-            (ready ? "sun.max.fill" : lid != nil ? "hourglass" : "sun.min")
-        if symbol != lastSymbol {
-            item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "LumenBar")
-            lastSymbol = symbol
-        }
-        state.title = "LumenBar · " + label
-        item.button?.toolTip = state.title
+        return nil
     }
 
-    func menuWillOpen(_ menu: NSMenu) { render() }
+    // MARK: Updates
+
+    @objc private func tick() {
+        session.tick()
+        refresh()
+        if let quitBy, !session.restoringSleep || ContinuousClock.now >= quitBy {
+            self.quitBy = nil
+            // The helper keeps trying on its own if sleep is not back yet.
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+    }
+
+    private func refresh() {
+        if session.needsTicks && timer == nil {
+            let timer = Timer(timeInterval: 1, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+            timer.tolerance = 0.1
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        } else if !session.needsTicks {
+            timer?.invalidate()
+            timer = nil
+        }
+
+        stop.isHidden = session.mode == nil
+        lidItem.isEnabled = session.canStartLidClosed
+        status.title = "LumenBar · " + session.statusText
+        statusItem.button?.toolTip = status.title
+        let symbol = currentSymbol
+        if symbol != self.symbol {
+            self.symbol = symbol
+            statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "LumenBar")
+        }
+    }
+
+    private var currentSymbol: String {
+        if session.sleepStuck { return "exclamationmark.triangle" }
+        switch session.mode {
+        case .awake: return "sun.max.fill"
+        case .lidClosed: return session.lidReady ? "laptopcomputer" : "hourglass"
+        case nil: break
+        }
+        if session.restoringSleep { return "hourglass" }
+        if let end = session.lastEnd, !end.reason.expected, !warningSeen { return "exclamationmark.triangle" }
+        return "sun.min"
+    }
+
+    private func handle(_ event: Session.Event) {
+        switch event {
+        case .started(let mode, let minutes):
+            log.notice("Started \(mode.rawValue, privacy: .public) session, minutes: \(minutes ?? 0)")
+            askToNotify()
+        case .ended(let reason):
+            log.notice("Session ended: \(reason.text, privacy: .public)")
+            warningSeen = false
+            if !reason.expected { notify("Session ended", reason.text) }
+        case .virtualDesktop(let available):
+            log.notice("Screen for closed lid available: \(available)")
+        case .sleepStuck:
+            log.error("System sleep is still off after the session")
+            notify("Sleep is still off", "Run in Terminal: sudo pmset -a disablesleep 0")
+        }
+    }
+
+    // MARK: Notifications
+
+    // The completion handlers run on another queue, so they must stay @Sendable.
+
+    private func askToNotify() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { @Sendable _, error in
+            if let error { log.error("Notifications unavailable: \(error.localizedDescription, privacy: .public)") }
+        }
+    }
+
+    private func notify(_ title: String, _ body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { @Sendable error in
+            if let error { log.error("Could not notify: \(error.localizedDescription, privacy: .public)") }
+        }
+    }
+
+    // MARK: Quitting
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard lid != nil else { return .terminateNow }
-        finish()
-        guard authorized else { return .terminateNow }
-        waitingToQuit = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
-            guard let self, self.waitingToQuit else { return }
-            self.waitingToQuit = false
-            if LidSession.sleepDisabled != false {
-                self.warning = "Check system sleep settings"
-                sender.reply(toApplicationShouldTerminate: false)
-            } else {
-                sender.reply(toApplicationShouldTerminate: true)
-            }
-        }
+        session.end()
+        guard session.restoringSleep else { return .terminateNow }
+        quitBy = .now + .seconds(12)
+        refresh()
         return .terminateLater
     }
-    func applicationWillTerminate(_ notification: Notification) { finish() }
 }
 
-// Installer smoke test. Use the signed client and the same XPC lifecycle
-// as the menu, without opening a second menu or changing display layout.
-if CommandLine.arguments.dropFirst() == ["--verify-power-helper"] {
-    guard LidSession.sleepDisabled == false else { exit(2) }
-    Task { @MainActor in
-        for cycle in 1...2 {
-            let client = LidSession()
-            client.start()
-            for _ in 0..<100 where client.running && !client.acknowledged {
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            guard client.acknowledged && LidSession.sleepDisabled == true else {
-                client.stop()
-                exit(3)
-            }
-            client.stop()
-            for _ in 0..<100 where client.running {
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            guard !client.running && LidSession.sleepDisabled == false else { exit(4) }
-            print("Power cycle \(cycle) passed")
-        }
-        exit(0)
+/// Used by install.sh. Turns sleep off and on twice through the installed helper,
+/// with no menu and no display changes. Returns a process exit code.
+@MainActor private func verifyPowerHelper() async -> Int32 {
+    func wait(_ done: () -> Bool) async -> Bool {
+        for _ in 0..<100 where !done() { try? await Task.sleep(for: .milliseconds(100)) }
+        return done()
     }
+    guard PowerState.sleepDisabled == false else { return 2 }
+    for cycle in 1...2 {
+        let lock = LidSession()
+        lock.start()
+        let locked = await wait { lock.acknowledged || !lock.running } && lock.acknowledged && PowerState.sleepDisabled == true
+        lock.stop()
+        let released = await wait { !lock.running } && PowerState.sleepDisabled == false
+        guard locked else { return 3 }
+        guard released else { return 4 }
+        print("Power cycle \(cycle) passed")
+    }
+    return 0
+}
+
+if CommandLine.arguments.dropFirst() == ["--verify-power-helper"] {
+    Task { @MainActor in exit(await verifyPowerHelper()) }
     dispatchMain()
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let delegate = Lumen()
+let delegate = LumenApp()
 app.delegate = delegate
 app.run()

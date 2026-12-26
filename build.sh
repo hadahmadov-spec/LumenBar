@@ -1,19 +1,29 @@
 #!/bin/zsh
+# Builds LumenBar.app and its sleep helper into a folder. Installs nothing.
+# Usage: ./build.sh [folder]
 set -eu
+setopt no_bg_nice
 cd "${0:A:h}"
-mkdir -p "$HOME/Applications"
-bundle="$HOME/Applications/LumenBar.app"
-[[ ! -e "$bundle" ]] || { echo "LumenBar.app already exists"; exit 1; }
-stage=$(mktemp -d "$HOME/Applications/.lumen.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
-out="$stage/LumenBar.app/Contents"
-mkdir -p "$out/MacOS"
-mkdir -p "$out/Resources" "$stage/LumenBar.iconset"
-swift Icon.swift "$stage/LumenBar.iconset"
-iconutil -c icns "$stage/LumenBar.iconset" -o "$out/Resources/LumenBar.icns"
-clang -O2 -fobjc-arc -c Desktop.m -o "$stage/Desktop.o"
-swiftc -swift-version 6 -O -import-objc-header Desktop.h main.swift LidSession.swift PowerProtocol.swift "$stage/Desktop.o" -framework AppKit -framework IOKit -o "$out/MacOS/LumenBar"
-cat > "$out/Info.plist" <<'PLIST'
+out="${1:-.agent-tmp/build}"
+mkdir -p "$out"
+out="${out:A}"
+app="$out/LumenBar.app"
+rm -rf "$app" "$out/helper"
+work=$(mktemp -d "$out/.work.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/LumenBar.iconset"
+
+jobs=()
+{ swift Icon.swift "$work/LumenBar.iconset"
+  iconutil -c icns "$work/LumenBar.iconset" -o "$app/Contents/Resources/LumenBar.icns" } & jobs+=$!
+{ clang -Wall -Wextra -Werror -O2 -fobjc-arc -c Desktop.m -o "$work/Desktop.o"
+  swiftc -swift-version 6 -O -warnings-as-errors -import-objc-header Desktop.h \
+      main.swift MacEnvironment.swift Session.swift LidSession.swift PowerProtocol.swift "$work/Desktop.o" \
+      -framework AppKit -framework IOKit -o "$app/Contents/MacOS/LumenBar" } & jobs+=$!
+swiftc -swift-version 6 -O -warnings-as-errors PowerProtocol.swift PowerHelper.swift -o "$out/helper" & jobs+=$!
+for job in $jobs; do wait $job; done
+
+cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>LumenBar</string>
@@ -21,13 +31,14 @@ cat > "$out/Info.plist" <<'PLIST'
 <key>CFBundleIconFile</key><string>LumenBar.icns</string>
 <key>CFBundleIdentifier</key><string>local.ahmadov.LumenBar</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>5</string>
-<key>CFBundleShortVersionString</key><string>1.2</string>
+<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>1.3</string>
 <key>LSUIElement</key><true/>
 <key>LSMultipleInstancesProhibited</key><true/>
 </dict></plist>
 PLIST
-plutil -lint "$out/Info.plist"
-codesign --force --options runtime --sign - "$stage/LumenBar.app"
-codesign --verify --strict "$stage/LumenBar.app"
-mv "$stage/LumenBar.app" "$bundle"
+plutil -lint -s "$app/Contents/Info.plist"
+codesign --force --options runtime --sign - "$app"
+codesign --force --options runtime --sign - --identifier local.ahmadov.LumenBar.power "$out/helper"
+codesign --verify --strict "$app" "$out/helper"
+echo "Built $app"

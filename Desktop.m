@@ -26,7 +26,7 @@
     id<LBDisplay> _display;
     unsigned _width, _height;
     BOOL _retina;
-    double _absentSince;
+    double _absentSince, _retryAt;
 }
 
 // A physical display always takes precedence, even when it is asleep.
@@ -44,7 +44,7 @@
         if (screens[i] != _display.displayID) { other = YES; break; }
     }
     if (!closed || other) {
-        _absentSince = 0;
+        _absentSince = _retryAt = 0;
         _display = nil;
         if (known && other) {
             CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
@@ -64,9 +64,11 @@
     }
     double now = NSProcessInfo.processInfo.systemUptime;
     if (!_absentSince) _absentSince = now;
-    if (now - _absentSince < 2) return NO;
+    if (now - _absentSince < 2 || now < _retryAt) return NO;
     // Recheck immediately before creating a headless display.
     if (CGGetOnlineDisplayList(32, screens, &count) != kCGErrorSuccess || count) return NO;
+    // The session goes on without a display, so do not retry every second.
+    _retryAt = now + 30;
     @try {
         id<LBDescriptor> d = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
         d.name = @"LumenBar";
