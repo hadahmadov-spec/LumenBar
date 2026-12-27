@@ -29,7 +29,7 @@ If the icon is missing, the menu bar is probably full and macOS has hidden it. I
 
 A session keeps the display awake and turns off all system sleep with `pmset -a disablesleep 1`, including the Sleep command. **Do not put the Mac in a bag during a session.** Anyone who opens the lid may reach your unlocked desktop.
 
-When the session ends, sleep comes back. If the lid is closed and no monitor is connected, the Mac then goes to sleep within a few seconds, even if other apps ask it to stay awake. The helper does the same if the app crashes.
+When the session ends, sleep comes back. If the lid is closed and no monitor is connected, the Mac then goes to sleep within a few seconds, even if other apps ask it to stay awake. Only a monitor connected directly to the Mac counts, not a wireless or virtual screen. The helper does the same if the app crashes.
 
 If the lid is closed and no monitor is connected for two seconds, LumenBar tries to create a virtual display for apps that need a screen. It never mirrors or changes a real display, and removes the virtual one when the lid opens or a monitor returns. If macOS refuses, the session goes on without a screen. This part uses undocumented macOS interfaces that may change with updates. macOS can still lock the screen, and LumenBar does not prevent that. Test your setup before you rely on it.
 
@@ -62,4 +62,4 @@ log show --last 1d --predicate 'subsystem == "local.ahmadov.LumenBar"'
 ./test.sh
 ```
 
-The tests cover the session rules, the helper and the connection between them with a simulated Mac, and check that sessions leave connected displays alone. They need no administrator rights and never change the real sleep setting.
+The tests cover the session rules, the helper and the connection between them with a simulated Mac, and check that sessions leave connected displays alone and that the helper notices a connected monitor. They need no administrator rights and never change the real sleep setting.

@@ -101,13 +101,13 @@ private let log = Logger(subsystem: logSubsystem, category: "helper")
     }
 
     /// macOS acts on a lid only when it moves, and ignores it while sleep is off.
-    /// Apply its own rule once after a session, so a closed Mac does not stay awake.
+    /// Look at it once after a session, so a closed Mac without a monitor does not stay awake.
     private func sleepIfLidStayedClosed() {
         guard let sleepBy else { return }
         let overdue = sleepBy.duration(to: power.now())
         // Much later means that the Mac slept in between. Do not send it back to sleep.
         if overdue < Self.settling && power.closedLidShouldSleep() {
-            log.notice("Lid is closed with no display, going to sleep")
+            log.notice("Lid is closed with no monitor, going to sleep")
             if power.sleepNow() {
                 self.sleepBy = nil
                 return

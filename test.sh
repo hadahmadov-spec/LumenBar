@@ -10,7 +10,7 @@ swiftc -swift-version 6 -warnings-as-errors -D TESTING PowerProtocol.swift Power
     LidSession.swift Session.swift Tests.swift -o "$work/tests" & unit=$!
 { clang -fobjc-arc -c Desktop.m -o "$work/Desktop.o"
   swiftc -swift-version 6 -parse-as-library -import-objc-header Desktop.h DisplayTests.swift \
-      "$work/Desktop.o" -o "$work/display-tests" } & display=$!
+      PowerProtocol.swift "$work/Desktop.o" -o "$work/display-tests" } & display=$!
 wait $unit
 wait $display
 

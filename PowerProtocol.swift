@@ -26,11 +26,28 @@ enum PowerState {
     static var sleepDisabled: Bool? { property("SleepDisabled") }
     static var lidClosed: Bool { property("AppleClamshellState") == true }
 
-    /// True when the lid is closed and macOS itself would sleep because of it.
-    /// macOS already accounts for an external display here.
-    static var closedLidShouldSleep: Bool {
-        lidClosed && property("AppleClamshellCausesSleep") == true
+    /// True when a monitor is connected to a port. Unlike CoreGraphics, the hardware
+    /// registry also answers a root service. Every port is listed there, but only one
+    /// with a monitor has display attributes.
+    static var monitorConnected: Bool {
+        var ports: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebuffer"),
+                                           &ports) == KERN_SUCCESS else { return false }
+        defer { IOObjectRelease(ports) }
+        while case let port = IOIteratorNext(ports), port != 0 {
+            defer { IOObjectRelease(port) }
+            func value(_ key: String) -> CFTypeRef? {
+                IORegistryEntryCreateCFProperty(port, key as CFString, nil, 0)?.takeRetainedValue()
+            }
+            if value("external") as? Bool == true && value("DisplayAttributes") != nil { return true }
+        }
+        return false
     }
+
+    /// True when nobody can see or use this Mac, so it should not stay awake.
+    /// Do not use AppleClamshellCausesSleep: macOS updates it only on some events and
+    /// can leave it at Yes while a monitor is in use.
+    static var closedLidShouldSleep: Bool { lidClosed && !monitorConnected }
 
     static var lowBattery: Bool {
         IOPSGetBatteryWarningLevel().rawValue >= kIOPSLowBatteryWarningEarly.rawValue
