@@ -436,6 +436,31 @@ final class FakeAssertion {}
     expect(!mac.session.sleepStuck, "clears the warning once sleep is back")
 }
 
+@MainActor func screenLockTests() {
+    print("Prevent screen lock")
+    weak var assertion: FakeAssertion?
+    var refuse = false
+    let prevention = ScreenLockPrevention {
+        guard !refuse else { return nil }
+        let made = FakeAssertion()
+        assertion = made
+        return made
+    }
+    expect(!prevention.active && assertion == nil, "is off at launch")
+    expect(prevention.toggle() && prevention.active && assertion != nil, "keeps the display on")
+    expect(prevention.toggle() && !prevention.active && assertion == nil, "gives the screen lock back")
+    refuse = true
+    expect(!prevention.toggle() && !prevention.active, "stays off if macOS refuses")
+    refuse = false
+    expect(prevention.toggle() && prevention.active, "works again after a refusal")
+
+    let mac = FakeMac()
+    mac.startConfirmed()
+    mac.session.end()
+    mac.helperRestoresSleep()
+    expect(prevention.active && !mac.stillAwake, "goes on when a session ends")
+}
+
 @MainActor func statusTests() {
     print("Status line")
     let mac = FakeMac()
@@ -466,6 +491,7 @@ final class FakeAssertion {}
         leaseTests()
         commandTests()
         sessionTests()
+        screenLockTests()
         statusTests()
         await linkTests()
         print(failures == 0 ? "PASS" : "\(failures) FAILED")

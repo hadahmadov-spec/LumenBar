@@ -24,11 +24,13 @@ private struct Choice {
 
 @MainActor final class LumenApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let session = Session(.live)
+    private let lockPrevention = ScreenLockPrevention { AwakeAssertion.screenLock() }
     // macOS hides icons that do not fit beside the camera. A narrow icon that never
     // changes its width is less likely to be pushed out when a session starts.
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let status = NSMenuItem()
     private let stop = NSMenuItem(title: "End Session", action: #selector(endSession), keyEquivalent: "")
+    private let preventLock = NSMenuItem(title: "Prevent Screen Lock", action: #selector(togglePreventLock), keyEquivalent: "")
     private var choices = [NSMenuItem]()
     private var timer: Timer?
     private var symbol = ""
@@ -65,6 +67,12 @@ private struct Choice {
         menu.addItem(.sectionHeader(title: "Turns off all sleep. Not for use in a bag."))
 
         menu.addItem(.separator())
+        preventLock.target = self
+        preventLock.image = NSImage(systemSymbolName: "lock.open", accessibilityDescription: nil)
+        preventLock.subtitle = "Keeps the display on"
+        menu.addItem(preventLock)
+
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit LumenBar", action: #selector(NSApplication.terminate), keyEquivalent: "q").target = NSApp
         return menu
     }
@@ -96,6 +104,25 @@ private struct Choice {
     @objc private func endSession() {
         session.end()
         refresh()
+    }
+
+    @objc private func togglePreventLock() {
+        let changed = lockPrevention.toggle()
+        refresh()
+        guard changed else {
+            log.error("macOS refused to prevent the screen lock")
+            return showLockRefusal()
+        }
+        log.notice("Prevent screen lock: \(self.lockPrevention.active)")
+    }
+
+    private func showLockRefusal() {
+        guard NSApp.modalWindow == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Screen Lock Not Prevented"
+        alert.informativeText = "macOS refused to keep the display on. Try again."
+        NSApp.activate()
+        alert.runModal()
     }
 
     private func askForMinutes() -> Int? {
@@ -145,7 +172,8 @@ private struct Choice {
         stop.isHidden = !session.active
         choices.forEach { $0.isEnabled = session.canStart }
         status.title = "LumenBar · " + session.statusText
-        statusItem.button?.toolTip = status.title
+        preventLock.state = lockPrevention.active ? .on : .off
+        statusItem.button?.toolTip = status.title + (lockPrevention.active ? " · Screen lock prevented" : "")
         let symbol = currentSymbol
         if symbol != self.symbol {
             self.symbol = symbol
@@ -158,7 +186,7 @@ private struct Choice {
         if session.active { return session.lidReady ? "mug.fill" : "hourglass" }
         if session.restoringSleep { return "hourglass" }
         if let end = session.lastEnd, !end.reason.expected, !warningSeen { return "exclamationmark.triangle" }
-        return "mug"
+        return lockPrevention.active ? "lock.open" : "mug"
     }
 
     private func handle(_ event: Session.Event) {

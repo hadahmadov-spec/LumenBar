@@ -17,7 +17,7 @@ session_active() {
 
 (( UID > 0 )) || fail "Run this as your own user, without sudo."
 if [[ "${1:-}" != --check ]] && session_active; then
-    fail "End the LumenBar session first. If there is none, another app has turned sleep off."
+    fail "End the LumenBar session and turn off Prevent Screen Lock first. If both are off, another app has turned sleep off."
 fi
 
 stage=$(mktemp -d "${TMPDIR:-/private/tmp}/LumenBar.XXXXXXXX")

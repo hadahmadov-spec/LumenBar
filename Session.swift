@@ -157,6 +157,27 @@ enum EndReason: String {
     }
 }
 
+/// Keeps an idle Mac from locking its screen, with or without a session.
+/// Off at every launch, so an unlocked Mac is always a fresh choice.
+@MainActor final class ScreenLockPrevention {
+    private let hold: () -> AnyObject?
+    private var assertion: AnyObject?
+
+    init(hold: @escaping () -> AnyObject?) { self.hold = hold }
+
+    var active: Bool { assertion != nil }
+
+    /// Returns false if macOS refused.
+    func toggle() -> Bool {
+        if active {
+            assertion = nil
+            return true
+        }
+        assertion = hold()
+        return active
+    }
+}
+
 extension Session {
     /// One line for the menu.
     var statusText: String {

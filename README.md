@@ -1,12 +1,12 @@
 # LumenBar
 
-LumenBar keeps your Mac running with the lid closed. It has one kind of session: whatever duration you choose, sleep is off and you can close the lid.
+LumenBar keeps your Mac running with the lid closed. It has one kind of session: whatever duration you choose, sleep is off and you can close the lid. It can also stop an idle Mac from locking its screen.
 
 Choose **Indefinitely**, a preset from 15 minutes to 4 hours, or **Custom Duration…** for 1 to 10,080 minutes. Choosing again during a session changes its duration. **End Session** or quitting the app ends it. It also ends at the macOS low battery warning.
 
 ## Install or update
 
-Use a Mac with Xcode or Command Line Tools and a Swift 6.2 compiler or later. End any LumenBar session, then run
+Use a Mac with Xcode or Command Line Tools and a Swift 6.2 compiler or later. End any LumenBar session, turn off **Prevent Screen Lock**, then run
 
 ```sh
 ./install.sh
@@ -19,6 +19,7 @@ The script builds the app, installs it in `~/Applications` with its sleep helper
 ## Menu bar icon
 
 - Empty mug: no session. LumenBar does not affect sleep.
+- Open lock: no session, but **Prevent Screen Lock** is on.
 - Full mug: sleep is off. You can close the lid.
 - Hourglass: sleep is being turned off or back on. Wait before you close the lid.
 - Triangle: the last session ended unexpectedly, or sleep is still off. Open the menu to see why.
@@ -31,9 +32,15 @@ A session keeps the display awake and turns off all system sleep with `pmset -a 
 
 When the session ends, sleep comes back. If the lid is closed and no monitor is connected, the Mac then goes to sleep within a few seconds, even if other apps ask it to stay awake. Only a monitor connected directly to the Mac counts, not a wireless or virtual screen. The helper does the same if the app crashes.
 
-If the lid is closed and no monitor is connected for two seconds, LumenBar tries to create a virtual display for apps that need a screen. It never mirrors or changes a real display, and removes the virtual one when the lid opens or a monitor returns. If macOS refuses, the session goes on without a screen. This part uses undocumented macOS interfaces that may change with updates. macOS can still lock the screen, and LumenBar does not prevent that. Test your setup before you rely on it.
+If the lid is closed and no monitor is connected for two seconds, LumenBar tries to create a virtual display for apps that need a screen. It never mirrors or changes a real display, and removes the virtual one when the lid opens or a monitor returns. If macOS refuses, the session goes on without a screen. This part uses undocumented macOS interfaces that may change with updates. macOS can still lock the screen when the lid closes, and LumenBar does not prevent that. Test your setup before you rely on it.
 
 LumenBar does not start a session if another app has already turned sleep off.
+
+## Prevent Screen Lock
+
+Choose **Prevent Screen Lock** to stop the Mac from locking on its own while you are away. A checkmark shows that it is on. Choose it again to turn it off. It works with or without a session, never ends on its own, even on low battery, and is off again after you quit LumenBar.
+
+It keeps the display on, so neither display sleep nor the screen saver can lock the Mac. It changes no security settings. **Anyone near the Mac can use it.** The screen still locks if you lock it yourself, choose Sleep or close the lid. During a session the display stays on even if this item is off.
 
 ## The helper
 
